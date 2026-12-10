@@ -1,0 +1,5 @@
+# cmd breaks on batch files with LF line endings
+*.bat text eol=crlf
+*.rc text eol=crlf
+*.ico binary
+*.jpg binary

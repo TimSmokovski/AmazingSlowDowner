@@ -1,0 +1,10 @@
+# build output and personal settings/presets (presets.ini holds paths to your songs)
+build/
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.ini
+__pycache__/
