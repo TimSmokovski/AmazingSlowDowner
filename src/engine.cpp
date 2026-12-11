@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <vector>
 
 using RubberBand::RubberBandStretcher;
@@ -62,7 +63,9 @@ struct Biquad {
 struct Engine::Impl {
     ma_device device{};
     bool deviceOk = false;
+    int deviceRate = 0;
     bool offline = false;
+    std::mutex swap;  // смена трека при открытом устройстве
     std::shared_ptr<Track> track;
 
     std::unique_ptr<RubberBandStretcher> rb[2];  // [0] — тип IV (R3), [1] — тип II (R2)
@@ -107,14 +110,18 @@ struct Engine::Impl {
     // и после него «только левый канал» уже не выделить. А разность каналов для караоке точна только на исходнике.
     void Input(long long pos, int n, float*& l, float*& r) {
         const Track& t = *track;
-        long long total = (long long)t.frames();
+        long long total = (long long)t.frames();  // сколько уже раскодировано; дальше — тишина
         bool ka = karaoke.load(), st = stereo.load();
         float mx = mix.load(), a = std::fabs(mx);
         bool matrix = ka || !st || a > 0.001f;
         if (!matrix && pos >= 0 && pos + n <= total) {
-            l = const_cast<float*>(t.L.data()) + pos;
-            r = const_cast<float*>(t.R.data()) + pos;
-            return;
+            const float* sl = t.Span(0, size_t(pos), size_t(n));
+            const float* sr = t.Span(1, size_t(pos), size_t(n));
+            if (sl && sr) {  // кусок целиком в одном блоке — без копирования
+                l = const_cast<float*>(sl);
+                r = const_cast<float*>(sr);
+                return;
+            }
         }
         if ((int)inL.size() < n) {
             inL.resize(n);
@@ -123,7 +130,7 @@ struct Engine::Impl {
         for (int i = 0; i < n; ++i) {
             long long k = pos + i;
             bool in = k >= 0 && k < total;
-            float lv = in ? t.L[size_t(k)] : 0.0f, rv = in ? t.R[size_t(k)] : 0.0f;
+            float lv = in ? t.L(size_t(k)) : 0.0f, rv = in ? t.R(size_t(k)) : 0.0f;
             if (ka) {  // центр (обычно голос) гасится разностью каналов
                 float d = lv - rv;
                 lv = d;
@@ -265,7 +272,9 @@ struct Engine::Impl {
     }
 
     void Render(float* out, int n) {
-        if (!track) {
+        // окно в этот миг меняет трек (устройство при этом не закрывается) — отдаём тишину
+        std::unique_lock<std::mutex> guard(swap, std::try_to_lock);
+        if (!guard.owns_lock() || !track) {
             std::fill(out, out + 2 * n, 0.0f);
             return;
         }
@@ -297,6 +306,7 @@ struct Engine::Impl {
         } else {
             double rate = active == kOff ? 1.0 : speed.load();
             double h = heard.load(), end = regionEnd.load();
+            if (track->complete()) end = std::min(end, double(track->frames()));  // заголовок мог ошибиться в длине
             int k = n;
             if (h + n * rate >= end) k = std::clamp(int((end - h) / rate), 0, n);
             RenderType(active, outL.data(), outR.data(), k);
@@ -375,6 +385,7 @@ struct Engine::Impl {
             return false;
         }
         deviceOk = true;
+        deviceRate = track->sampleRate;
         return true;
     }
 
@@ -382,6 +393,7 @@ struct Engine::Impl {
         if (deviceOk) {
             ma_device_uninit(&device);
             deviceOk = false;
+            deviceRate = 0;
         }
     }
 };
@@ -393,7 +405,10 @@ Engine::~Engine() {
 }
 
 bool Engine::SetTrack(std::shared_ptr<Track> track, std::wstring& err, bool withDevice) {
-    p_->CloseDevice();
+    // Устройство держим открытым, если частота та же: переоткрытие стоило ~0.1 с на каждый переход.
+    if (!withDevice || !track || p_->deviceRate != track->sampleRate) p_->CloseDevice();
+    {
+    std::lock_guard<std::mutex> guard(p_->swap);
     p_->offline = !withDevice;
     p_->playing = false;
     p_->ended = false;
@@ -417,7 +432,7 @@ bool Engine::SetTrack(std::shared_ptr<Track> track, std::wstring& err, bool with
     p_->ssPitch = 1e9;
 
     p_->regionStart = 0.0;
-    p_->regionEnd = double(p_->track->frames());
+    p_->regionEnd = p_->track->lengthFrames();
     p_->inL.assign(size_t(sr) * 2, 0.0f);
     p_->inR.assign(size_t(sr) * 2, 0.0f);
     p_->outL.assign(16384, 0.0f);
@@ -429,7 +444,8 @@ bool Engine::SetTrack(std::shared_ptr<Track> track, std::wstring& err, bool with
     p_->zeros.assign(8192, 0.0f);
     p_->eqSeen = -1;
     p_->active = p_->type.load();
-    return p_->OpenDevice(err);
+    }
+    return p_->OpenDevice(err);  // уже открыто — ничего не делает
 }
 
 void Engine::RenderBlock(float* interleavedStereo, int frames) {
@@ -442,7 +458,7 @@ bool Engine::Play(double fromSec, std::wstring& err) {
         return false;
     }
     if (!p_->OpenDevice(err)) return false;
-    double total = double(p_->track->frames());
+    double total = p_->track->lengthFrames();
     double pos = std::clamp(fromSec * p_->track->sampleRate, 0.0, std::max(0.0, total - 1));
     p_->ended = false;
     p_->commandPos = (long long)pos;
@@ -461,7 +477,7 @@ void Engine::Stop() {
 
 void Engine::Seek(double sec) {
     if (!p_->track) return;
-    double total = double(p_->track->frames());
+    double total = p_->track->lengthFrames();
     double pos = std::clamp(sec * p_->track->sampleRate, 0.0, std::max(0.0, total - 1));
     if (p_->playing.load()) {
         p_->commandPos = (long long)pos;
@@ -481,7 +497,7 @@ double Engine::DurationSec() const { return p_->track ? p_->track->seconds() : 0
 
 void Engine::SetRegion(double startSec, double endSec) {
     if (!p_->track) return;
-    double sr = p_->track->sampleRate, total = double(p_->track->frames());
+    double sr = p_->track->sampleRate, total = p_->track->lengthFrames();
     double s = std::clamp(startSec * sr, 0.0, total), e = std::clamp(endSec * sr, s + 1, total);
     p_->regionStart = s;
     p_->regionEnd = e;

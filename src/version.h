@@ -3,8 +3,8 @@
 // Used by C++ and by res/app.rc, so ASCII only.
 #pragma once
 
-#define ASD_VERSION_STR "1.0.0"
-#define ASD_VERSION_RC 1, 0, 0, 0
+#define ASD_VERSION_STR "1.0.1"
+#define ASD_VERSION_RC 1, 0, 1, 0
 
 // GitHub repository "owner/name" whose releases carry AmazingSlowDowner.exe.
 // Empty = updates are off. Only a repository that belongs to Tim may go here: whoever owns it

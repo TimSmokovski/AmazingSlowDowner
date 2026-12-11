@@ -9,9 +9,11 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -32,7 +34,59 @@ static std::wstring LowerExt(const std::wstring& path) {
     return e;
 }
 
-static std::wstring DecodeMF(const std::wstring& path, Track& out) {
+// ---------- Track: блоки ----------
+
+Track::Track() {
+    for (auto& b : blocks_) b.reset(new std::unique_ptr<float[]>[kMaxBlocks]);
+}
+
+double Track::seconds() const {
+    if (!sampleRate) return 0.0;
+    double have = double(frames()) / sampleRate;
+    return complete() ? have : std::max(have, estimateSec);
+}
+
+const float* Track::Span(int ch, size_t pos, size_t n) const {
+    if (n == 0 || pos + n > frames() || pos / kBlock != (pos + n - 1) / kBlock) return nullptr;
+    return blocks_[ch][pos / kBlock].get() + pos % kBlock;
+}
+
+bool Track::Append(const float* in, size_t n, int ch) {
+    size_t at = ready_.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i, ++at) {
+        size_t b = at / kBlock, k = at % kBlock;
+        if (b >= kMaxBlocks) {
+            ready_.store(at, std::memory_order_release);
+            return false;
+        }
+        if (k == 0 || !blocks_[0][b]) {
+            if (!blocks_[0][b]) blocks_[0][b].reset(new float[kBlock]);
+            if (!blocks_[1][b]) blocks_[1][b].reset(new float[kBlock]);
+        }
+        blocks_[0][b][k] = in[i * ch];
+        blocks_[1][b][k] = ch > 1 ? in[i * ch + 1] : in[i * ch];
+    }
+    ready_.store(at, std::memory_order_release);  // звуковой поток видит новые кадры только теперь
+    return true;
+}
+
+namespace {
+// Когда начинать играть: раскодировано столько секунд (или файл кончился)
+const double kReadySec = 3.0;
+
+struct ReadyGate {
+    const std::function<void()>& fn;
+    bool fired = false;
+    void Fire() {
+        if (!fired) {
+            fired = true;
+            if (fn) fn();
+        }
+    }
+};
+}  // namespace
+
+static std::wstring DecodeMF(const std::wstring& path, Track& out, ReadyGate& gate) {
     ComPtr<IMFSourceReader> reader;
     HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
     if (FAILED(hr)) return L"Windows не смогла открыть файл (" + Hex(hr) + L")";
@@ -54,21 +108,24 @@ static std::wstring DecodeMF(const std::wstring& path, Track& out) {
     UINT32 sr = MFGetAttributeUINT32(got.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
     if (!ch || !sr) return L"не удалось узнать формат звука";
 
+    out.sampleRate = int(sr);
     PROPVARIANT var;
     PropVariantInit(&var);
     if (SUCCEEDED(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &var))) {
-        double sec = double(var.uhVal.QuadPart) / 1e7;
-        size_t guess = size_t(sec * sr) + sr;
-        out.L.reserve(guess);
-        out.R.reserve(guess);
+        out.estimateSec = double(var.uhVal.QuadPart) / 1e7;
         PropVariantClear(&var);
     }
 
+    size_t readyAt = size_t(kReadySec * sr);
     for (;;) {
+        if (out.cancel.load()) break;
         DWORD flags = 0;
         ComPtr<IMFSample> sample;
         hr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, nullptr, &sample);
-        if (FAILED(hr)) return L"ошибка чтения посередине файла (" + Hex(hr) + L")";
+        if (FAILED(hr)) {
+            if (gate.fired) break;  // уже играет — оставляем, что успели прочитать
+            return L"ошибка чтения посередине файла (" + Hex(hr) + L")";
+        }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (!sample) continue;
         ComPtr<IMFMediaBuffer> buf;
@@ -76,16 +133,12 @@ static std::wstring DecodeMF(const std::wstring& path, Track& out) {
         BYTE* data = nullptr;
         DWORD len = 0;
         if (FAILED(buf->Lock(&data, nullptr, &len))) continue;
-        const float* f = reinterpret_cast<const float*>(data);
-        size_t n = len / (sizeof(float) * ch);
-        for (size_t i = 0; i < n; ++i) {
-            out.L.push_back(f[i * ch]);
-            out.R.push_back(ch > 1 ? f[i * ch + 1] : f[i * ch]);
-        }
+        bool room = out.Append(reinterpret_cast<const float*>(data), len / (sizeof(float) * ch), int(ch));
         buf->Unlock();
+        if (!room) break;
+        if (out.frames() >= readyAt) gate.Fire();
     }
-    out.sampleRate = int(sr);
-    if (out.L.empty()) return L"в файле нет звука";
+    if (out.frames() == 0) return L"в файле нет звука";
     return L"";
 }
 
@@ -110,40 +163,38 @@ static std::wstring DecodeVorbis(const std::wstring& path, Track& out) {
         free(pcm);
         return L"не получилось прочитать Ogg Vorbis";
     }
-    out.L.resize(size_t(n));
-    out.R.resize(size_t(n));
+    out.sampleRate = sr;
+    out.estimateSec = double(n) / sr;
+    std::vector<float> f(size_t(n) * 2);
     for (int i = 0; i < n; ++i) {
-        out.L[i] = pcm[i * ch] / 32768.0f;
-        out.R[i] = (ch > 1 ? pcm[i * ch + 1] : pcm[i * ch]) / 32768.0f;
+        f[2 * size_t(i)] = pcm[i * ch] / 32768.0f;
+        f[2 * size_t(i) + 1] = (ch > 1 ? pcm[i * ch + 1] : pcm[i * ch]) / 32768.0f;
     }
     free(pcm);
-    out.sampleRate = sr;
+    out.Append(f.data(), size_t(n), 2);
     return L"";
 }
 
-std::wstring DecodeFile(const std::wstring& path, Track& out) {
-    out = Track{};
+std::wstring DecodeFile(const std::wstring& path, Track& out, const std::function<void()>& onReady) {
     out.path = path;
-    std::wstring ext = LowerExt(path);
-    if (ext == L"ogg" || ext == L"oga") {
-        std::wstring err = DecodeVorbis(path, out);
-        if (err.empty()) return err;  // не вышло — пробуем ещё Windows (вдруг это Opus в .ogg)
-    }
-
-    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ReadyGate gate{onReady};
     std::wstring err;
-    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
-        out = Track{};
-        out.path = path;
-        err = DecodeMF(path, out);
-        MFShutdown();
-    } else {
-        err = L"не запустился декодер Windows (Media Foundation)";
+    std::wstring ext = LowerExt(path);
+    bool done = false;
+    if (ext == L"ogg" || ext == L"oga") done = DecodeVorbis(path, out).empty();  // не вышло — пробуем Windows (вдруг Opus)
+
+    if (!done) {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+            err = DecodeMF(path, out, gate);
+            MFShutdown();
+        } else {
+            err = L"не запустился декодер Windows (Media Foundation)";
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
     }
-    if (SUCCEEDED(co)) CoUninitialize();
-    if (!err.empty()) {
-        out.L.clear();
-        out.R.clear();
-    }
-    return err;
+    if (!err.empty() && !gate.fired) return err;
+    out.Finish();
+    gate.Fire();  // короткий файл — готов только теперь
+    return L"";
 }

@@ -63,6 +63,10 @@ int wmain(int argc, wchar_t** argv) {
             engine.SetKaraoke(true);
         } else if (f == L"--mono") {
             engine.SetStereo(false);
+        } else if (f == L"--eq" && i + 2 < argc) {  // --eq полоса(0..6) дБ
+            engine.SetEqEnabled(true);
+            engine.SetEqGain(_wtoi(argv[i + 1]), _wtof(argv[i + 2]));
+            i += 2;
         }
     }
     engine.Play(from, err);

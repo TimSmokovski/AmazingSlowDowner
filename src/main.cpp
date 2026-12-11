@@ -50,6 +50,7 @@ const UINT WM_APP_LOADED = WM_APP + 1;
 const UINT WM_APP_UPDATE_INFO = WM_APP + 2;   // lp = UpdateInfo*
 const UINT WM_APP_UPDATE_PROGRESS = WM_APP + 3;  // wp = проценты
 const UINT WM_APP_UPDATE_DONE = WM_APP + 4;   // lp = UpdateDone*
+const UINT WM_APP_LOAD_DONE = WM_APP + 5;     // трек дочитан до конца
 const UINT_PTR kUiTimer = 1;
 
 // Раскладка в точках при 96 dpi — по снимку оригинала.
@@ -94,11 +95,12 @@ struct Preset {
 HINSTANCE g_inst;
 HWND g_wnd, g_list, g_vol, g_eqOn, g_ka, g_st, g_typeBtn, g_spin[6], g_startPt, g_endPt, g_start, g_end,
     g_comment, g_loopCk, g_speed, g_pitch, g_mixSl, g_cue, g_eq[Engine::kEqBands];
-HFONT g_font, g_fontBold, g_fontSym;
+HFONT g_font, g_fontSym;
 ULONG_PTR g_gdiplus;
 
 Engine g_engine;
 std::shared_ptr<Track> g_track;
+std::shared_ptr<Track> g_pending;  // выбранный, но ещё не готовый к игре
 std::vector<std::wstring> g_files;
 int g_current = -1, g_loadSeq = 0, g_loadIndex = -1;
 bool g_loading = false, g_loadAutoplay = false, g_paused = false, g_cueDragging = false;
@@ -230,6 +232,36 @@ void SaveSettings() {
         swprintf(k, 8, L"eq%d", i);
         WriteInt(k, g_eqTenths[i]);
     }
+}
+
+// Список песен переживает выход: секция [playlist] в settings.ini — пути по порядку и какая была открыта.
+void SavePlaylist() {
+    std::wstring ini = IniPath(L"settings.ini");
+    if (ini.empty()) return;
+    std::wstring sec;  // «ключ=значение\0…\0\0» — секция пишется целиком, старые строки уходят
+    int cur = g_loading ? g_loadIndex : g_current;
+    sec += L"current=" + std::to_wstring(cur) + L'\0';
+    for (size_t i = 0; i < g_files.size(); ++i) sec += L"f" + std::to_wstring(i) + L"=" + g_files[i] + L'\0';
+    sec += L'\0';
+    WritePrivateProfileSectionW(L"playlist", sec.c_str(), ini.c_str());
+}
+
+// Возвращает, какую песню открыть (-1 — никакую). Пропавшие с диска файлы пропускаются.
+int LoadPlaylist(std::vector<std::wstring>& out) {
+    std::wstring ini = IniPath(L"settings.ini");
+    if (ini.empty()) return -1;
+    int cur = int(GetPrivateProfileIntW(L"playlist", L"current", -1, ini.c_str())), pick = -1;
+    std::vector<wchar_t> b(32768);
+    for (int i = 0;; ++i) {
+        std::wstring key = L"f" + std::to_wstring(i);
+        DWORD n = GetPrivateProfileStringW(L"playlist", key.c_str(), L"", b.data(), DWORD(b.size()), ini.c_str());
+        if (n == 0) break;
+        std::wstring p(b.data(), n);
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (i == cur) pick = int(out.size());
+        out.push_back(std::move(p));
+    }
+    return pick;
 }
 
 std::wstring PresetSection() {
@@ -627,28 +659,55 @@ void StartLoad(int index, bool autoplay) {
     g_loading = true;
     g_loadIndex = index;
     g_loadAutoplay = autoplay;
-    g_engine.Stop();
-    g_paused = false;
+    // прошлое звучит, пока новое не готово (это сотые доли секунды) — без провала в тишину
+    if (g_pending) g_pending->cancel = true;  // недогруженный прошлый выбор больше не нужен
+    auto track = std::make_shared<Track>();
+    g_pending = track;
     SendMessageW(g_list, LB_SETCURSEL, index, 0);
     RefreshState();
     HWND wnd = g_wnd;
-    std::thread([wnd, path, seq, index, autoplay] {
-        auto track = std::make_shared<Track>();
-        std::wstring err = DecodeFile(path, *track);
-        auto* r = new LoadResult{seq, index, err.empty() ? track : nullptr, err, autoplay};
-        if (!PostMessageW(wnd, WM_APP_LOADED, 0, LPARAM(r))) delete r;
+    std::thread([wnd, path, seq, index, autoplay, track] {
+        bool ready = false;
+        // играть можно, как только раскодированы первые секунды; остальное декодер дочитывает сам
+        std::wstring err = DecodeFile(path, *track, [&] {
+            ready = true;
+            auto* r = new LoadResult{seq, index, track, L"", autoplay};
+            if (!PostMessageW(wnd, WM_APP_LOADED, 0, LPARAM(r))) delete r;
+        });
+        if (!ready) {
+            auto* r = new LoadResult{seq, index, nullptr, err, autoplay};
+            if (!PostMessageW(wnd, WM_APP_LOADED, 0, LPARAM(r))) delete r;
+        } else {
+            PostMessageW(wnd, WM_APP_LOAD_DONE, 0, 0);  // дочитан: длина теперь точная
+        }
     }).detach();
+}
+
+// Файл дочитан до конца: длина по заголовку могла быть неточной — поправить ползунки и участок.
+void OnLoadDone() {
+    if (!g_track || !g_track->complete()) return;
+    int total = std::max(1, int(g_track->seconds() * kFps));
+    if (total == g_totalF) return;
+    bool endAtEnd = g_endF >= g_totalF;
+    g_totalF = total;
+    SetRange(g_start, 0, g_totalF);
+    SetRange(g_end, 0, g_totalF);
+    g_startF = std::min(g_startF, g_totalF - 1);
+    if (endAtEnd || g_endF > g_totalF) g_endF = g_totalF;
+    ApplyRegion();
 }
 
 void OnLoaded(LoadResult* raw) {
     std::unique_ptr<LoadResult> r(raw);
     if (r->seq != g_loadSeq) return;  // пока грузилось, выбрали другой файл
     g_loading = false;
+    g_pending.reset();
     if (!r->track) {
         RefreshState();
         ReportError(L"Не открылся файл:\n" + r->error);
         return;
     }
+    if (g_track && g_track != r->track) g_track->cancel = true;  // прошлый трек, если ещё дочитывался
     g_track = r->track;
     g_current = r->index;
     InvalidateRect(g_list, nullptr, FALSE);
@@ -713,6 +772,8 @@ void CancelLoad() {
     if (!g_loading) return;
     ++g_loadSeq;  // результат загрузки, когда придёт, будет выброшен
     g_loading = false;
+    if (g_pending) g_pending->cancel = true;
+    g_pending.reset();
 }
 
 // Убирает песню только из списка; файл на диске не трогается. Если она играет — доигрывает.
@@ -1025,6 +1086,19 @@ HWND Slider(DWORD style, int x, int y, int w, int h, int id, int lo, int hi, int
     return s;
 }
 
+// Щелчок по пустому месту списка (ниже последней песни) ничего не меняет: выделение остаётся на треке.
+WNDPROC g_listProc = nullptr;
+LRESULT CALLBACK ListProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK || m == WM_RBUTTONDOWN) {
+        LRESULT hit = CallWindowProcW(g_listProc, h, LB_ITEMFROMPOINT, 0, lp);
+        if (HIWORD(hit) != 0 || int(SendMessageW(h, LB_GETCOUNT, 0, 0)) == 0) {  // мимо песен
+            SetFocus(h);
+            return 0;
+        }
+    }
+    return CallWindowProcW(g_listProc, h, m, wp, lp);
+}
+
 void CreateControls() {
     // левая колонка
     Make(ui::kButton, L"Open File...", 0, 12, 10, 150, 26, IDC_OPEN);
@@ -1032,12 +1106,13 @@ void CreateControls() {
                   LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
                   kListBox.left + 1, kListBox.top + 1, kListBox.right - kListBox.left - 2,
                   kListBox.bottom - kListBox.top - 2, IDC_LIST);
+    g_listProc = WNDPROC(SetWindowLongPtrW(g_list, GWLP_WNDPROC, LONG_PTR(ListProc)));
     g_vol = Slider(ui::kSlVert, 8, 324, 22, 114, IDC_VOL, 0, 100, g_volume);
     g_eqOn = Make(ui::kButton, L"EQ", ui::kBtnCheck, 40, 332, 54, 22, IDC_EQON);
     g_ka = Make(ui::kButton, L"KA", ui::kBtnCheck, 40, 374, 54, 22, IDC_KA);
     g_st = Make(ui::kButton, L"ST", ui::kBtnCheck, 40, 416, 54, 22, IDC_ST);
     for (int i = 0; i < Engine::kEqBands; ++i)
-        g_eq[i] = Slider(ui::kSlVert | ui::kSlCenter, kEqX + i * kEqStep - 10, 324, 20, 80, IDC_EQ0 + i, -120, 120,
+        g_eq[i] = Slider(ui::kSlVert | ui::kSlCenter | ui::kSlDetent, kEqX + i * kEqStep - 10, 324, 20, 80, IDC_EQ0 + i, -120, 120,
                          g_eqTenths[i]);
     g_typeBtn = Make(ui::kButton, kTypeNames[g_type], ui::kBtnDrop, 98, 412, 190, 26, IDC_TYPE);
 
@@ -1302,15 +1377,19 @@ void DrawListItem(const DRAWITEMSTRUCT* di) {
         FillRect(di->hDC, &r, ui::Brush(t.field));
         return;
     }
-    // Без синей заливки: выбранная/текущая песня просто полужирная, тем же цветом
-    bool mark = (di->itemState & ODS_SELECTED) != 0 || int(di->itemID) == g_current;
-    FillRect(di->hDC, &r, ui::Brush(t.field));
+    // Выбранная/текущая песня — серая подсветка фона (синюю Тим просил убрать)
+    // только выбранная: подсветка переезжает сразу по щелчку, не ждёт, пока новый трек загрузится
+    // если выделение всё же пропало — подсвечиваем ту, что открыта
+    int cur = g_loading ? g_loadIndex : g_current;
+    bool mark = (di->itemState & ODS_SELECTED) != 0 ||
+                (SendMessageW(g_list, LB_GETCURSEL, 0, 0) < 0 && int(di->itemID) == cur);
+    FillRect(di->hDC, &r, ui::Brush(mark ? t.selBg : t.field));
     int len = int(SendMessageW(g_list, LB_GETTEXTLEN, di->itemID, 0));
     std::wstring text(size_t(std::max(len, 0)) + 1, L'\0');
     SendMessageW(g_list, LB_GETTEXT, di->itemID, LPARAM(text.data()));
     SetBkMode(di->hDC, TRANSPARENT);
-    SetTextColor(di->hDC, t.fieldText);
-    HGDIOBJ of = SelectObject(di->hDC, mark ? g_fontBold : g_font);
+    SetTextColor(di->hDC, mark ? t.selText : t.fieldText);
+    HGDIOBJ of = SelectObject(di->hDC, g_font);
     r.left += S(5);
     r.right -= S(4);
     DrawTextW(di->hDC, text.c_str(), -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1410,6 +1489,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_LOADED:
             OnLoaded(reinterpret_cast<LoadResult*>(lp));
             return 0;
+        case WM_APP_LOAD_DONE:
+            OnLoadDone();
+            return 0;
         case WM_APP_UPDATE_INFO:
             OnUpdateInfo(reinterpret_cast<UpdateInfo*>(lp));
             return 0;
@@ -1430,6 +1512,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, kUiTimer);
             g_engine.Shutdown();
             SaveSettings();
+            SavePlaylist();
             PostQuitMessage(0);
             return 0;
     }
@@ -1523,8 +1606,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_font = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                          CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    g_fontBold = CreateFontW(-MulDiv(11, dpi, 72), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                             CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_fontSym = CreateFontW(-MulDiv(13, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                             CLEARTYPE_QUALITY, 0, L"Segoe UI Symbol");
     ui::Init(inst, dpi, g_font, g_fontSym);
@@ -1548,7 +1629,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     ShowWindow(wnd, show);
     UpdateWindow(wnd);
 
-    // файлы из командной строки (перетащили на ярлык)
+    // прошлый список песен (без автозапуска звука)
+    {
+        std::vector<std::wstring> saved;
+        int pick = LoadPlaylist(saved);
+        if (!saved.empty()) {
+            AddFiles(saved);
+            if (pick >= 0 && !(argv && argc > firstFile)) StartLoad(pick, false);
+        }
+    }
+    // файлы из командной строки (перетащили на ярлык) — добавляются к списку и открываются
     if (argv && argc > firstFile) {
         std::vector<std::wstring> paths(argv + firstFile, argv + argc);
         StartLoad(AddFiles(paths), false);

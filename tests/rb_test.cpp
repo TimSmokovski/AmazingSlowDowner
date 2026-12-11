@@ -60,7 +60,14 @@ int wmain(int argc, wchar_t** argv) {
         size_t req = rb.getSamplesRequired();
         if (req == 0) req = 512;
         size_t take = std::min(req, n - pos);
-        const float* ip[2] = {t.L.data() + pos, t.R.data() + pos};
+        static std::vector<float> cl, cr;  // трек лежит блоками — кусок копируем подряд
+        cl.resize(take);
+        cr.resize(take);
+        for (size_t i = 0; i < take; ++i) {
+            cl[i] = t.L(pos + i);
+            cr[i] = t.R(pos + i);
+        }
+        const float* ip[2] = {cl.data(), cr.data()};
         pos += take;
         rb.process(ip, take, pos == n);
         drain();

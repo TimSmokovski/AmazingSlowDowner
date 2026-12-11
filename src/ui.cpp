@@ -14,8 +14,12 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "msimg32.lib")  // GradientFill
 
 namespace ui {
+
+void FaceBox(HDC dc, const RECT& r, int radius, COLORREF face, COLORREF border);
+COLORREF FaceEdge();
 
 const wchar_t kButton[] = L"TsmButton";
 const wchar_t kSlider[] = L"TsmSlider";
@@ -26,10 +30,10 @@ namespace {
 const Theme kLight = {
     false,
     RGB(240, 240, 240), RGB(0, 0, 0), RGB(100, 100, 100), RGB(172, 172, 172),
-    RGB(253, 253, 253), RGB(229, 241, 251), RGB(204, 228, 247),
+    RGB(238, 238, 238), RGB(229, 241, 251), RGB(204, 228, 247),  // кнопки серее, как в оригинале
     RGB(255, 255, 255), RGB(0, 0, 0),
     RGB(200, 200, 200), RGB(0, 103, 192), RGB(30, 130, 225), RGB(255, 255, 255),
-    RGB(0, 120, 215), RGB(255, 255, 255),
+    RGB(218, 218, 218), RGB(0, 0, 0),  // выбранный трек: серая подсветка, не синяя
     RGB(240, 240, 240), RGB(204, 228, 247),
 };
 const Theme kDark = {
@@ -38,7 +42,7 @@ const Theme kDark = {
     RGB(52, 52, 52), RGB(66, 66, 66), RGB(82, 82, 82),
     RGB(22, 22, 22), RGB(235, 235, 235),
     RGB(80, 80, 80), RGB(96, 170, 255), RGB(140, 195, 255), RGB(16, 16, 16),
-    RGB(0, 90, 170), RGB(255, 255, 255),
+    RGB(64, 64, 64), RGB(255, 255, 255),
     RGB(32, 32, 32), RGB(64, 64, 64),
 };
 
@@ -122,7 +126,8 @@ void PaintButton(HWND h, HDC dc, const RECT& rc, const Btn& d) {
     } else {
         bool pressed = d.down && d.hot;
         COLORREF fill = !en ? t.bg : pressed ? t.facePress : d.hot ? t.faceHot : t.face;
-        Box(dc, rc, S(6), fill, d.hot && en ? t.accent : t.line);
+        if (en) FaceBox(dc, rc, S(5), fill, d.hot ? t.accent : FaceEdge());
+        else Box(dc, rc, S(5), fill, t.line);
         SetTextColor(dc, en ? t.text : t.dim);
         if (st & kBtnDrop) {
             RECT tr = rc;
@@ -244,8 +249,9 @@ Geo GetGeo(HWND h) {
     g.len = g.vert ? rc.bottom : rc.right;
     g.across = g.vert ? rc.right : rc.bottom;
     g.arrow = (st & kSlArrows) ? g.across : 0;
-    g.thumbLen = S(11);
-    g.thumbAcross = std::min(g.across - S(2), S(20));
+    // бегунок — прямоугольная «кнопка», как в оригинале: поперёк длинный, вдоль узкий
+    g.thumbLen = g.vert ? S(10) : S(17);
+    g.thumbAcross = std::min(g.across - S(2), S(21));
     g.a0 = g.arrow + g.thumbLen / 2 + 1;
     g.a1 = g.len - g.arrow - g.thumbLen / 2 - 1;
     return g;
@@ -278,26 +284,24 @@ int HitPart(const Geo& g, const Sl& d, int x, int y) {
 void PaintSlider(HWND h, HDC dc, const RECT& rc, const Sl& d) {
     const Theme& t = g_t;
     Geo g = GetGeo(h);
-    DWORD st = Style(h);
     bool en = IsWindowEnabled(h) != FALSE;
     FillRect(dc, &rc, Brush(t.bg));
     // прямоугольник по оси: a..b вдоль, c0..c1 поперёк
     auto R = [&](int a, int b, int c0, int c1) {
         return g.vert ? RECT{c0, g.len - b, c1, g.len - a} : RECT{a, c0, b, c1};
     };
-    int mid = g.across / 2, th = std::max(3, S(4)), c0 = mid - th / 2;
-    Box(dc, R(g.a0 - th / 2, g.a1 + th / 2, c0, c0 + th), th, t.groove, t.groove);
-
-    int c = ToCoord(g, d, d.pos);
-    int origin = (st & kSlCenter) ? ToCoord(g, d, d.min + (d.max - d.min) / 2) : g.a0;
-    if (st & kSlCenter) {  // метка середины (100%, 0 полутонов, центр микса)
-        RECT tick = R(origin, origin + std::max(1, S(1)) + 1, mid - S(7), mid + S(7) + 1);
+    // Вид как у оригинала (снимок Тима): тонкая серая дорожка без цветной заливки,
+    // по краям стрелки, бегунок — серая прямоугольная кнопка.
+    int mid = g.across / 2, th = std::max(2, S(2)), c0 = mid - th / 2;
+    RECT groove = R(g.a0 - g.thumbLen / 2, g.a1 + g.thumbLen / 2, c0, c0 + th);
+    FillRect(dc, &groove, Brush(en ? t.line : t.groove));
+    if (Style(h) & kSlDetent) {  // метка нуля по обе стороны дорожки
+        int z = ToCoord(g, d, d.min + (d.max - d.min) / 2);
+        RECT tick = R(z, z + std::max(1, S(1)), mid - S(6), mid + S(6) + 1);
         FillRect(dc, &tick, Brush(t.dim));
     }
-    if (en && !(st & kSlNoFill)) {
-        int lo = std::min(origin, c), hi = std::max(origin, c);
-        if (hi > lo) Box(dc, R(lo, hi, c0, c0 + th), th, t.accent, t.accent);
-    }
+
+    int c = ToCoord(g, d, d.pos);
     if (g.arrow) {
         int ac = g.arrow / 2;
         COLORREF dec = en && (d.hot == kArrowDec || d.press == kArrowDec) ? t.text : t.dim;
@@ -310,10 +314,12 @@ void PaintSlider(HWND h, HDC dc, const RECT& rc, const Sl& d) {
             Tri(dc, g.len - ac, mid, S(4), 1, inc);
         }
     }
-    bool hot = d.drag || d.hot == kThumb;
-    COLORREF tc = !en ? t.groove : hot ? t.accentHot : t.accent;
+    bool hot = d.hot == kThumb, down = d.drag;
+    COLORREF fill = !en ? t.bg : down ? t.facePress : hot ? t.faceHot : t.face;
     int ta = mid - g.thumbAcross / 2, tl = c - g.thumbLen / 2;
-    Box(dc, R(tl, tl + g.thumbLen, ta, ta + g.thumbAcross), S(5), tc, tc);
+    RECT thumb = R(tl, tl + g.thumbLen, ta, ta + g.thumbAcross);
+    if (en) FaceBox(dc, thumb, S(3), fill, hot || down ? t.accent : FaceEdge());
+    else Box(dc, thumb, S(3), fill, t.line);
 }
 
 void StepSlider(HWND h, int part) {
@@ -391,7 +397,12 @@ LRESULT CALLBACK SliderProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Geo g = GetGeo(h);
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             if (d->drag) {
-                int pos = ToPos(g, *d, Along(g, x, y) - d->dragOff);
+                int a = Along(g, x, y) - d->dragOff;
+                int pos = ToPos(g, *d, a);
+                if (Style(h) & kSlDetent) {  // зацепка на середине: рядом с нулём бегунок встаёт ровно на 0
+                    int mid = d->min + (d->max - d->min) / 2;
+                    if (std::abs(a - ToCoord(g, *d, mid)) <= S(5)) pos = mid;
+                }
                 if (pos != d->pos) {
                     d->pos = pos;
                     Redraw(h);
@@ -480,8 +491,13 @@ void PaintSpin(HWND h, HDC dc, const RECT& rc, const Spin& d) {
     auto face = [&](int part) {
         return !en ? t.bg : d.press == part ? t.facePress : d.hot == part ? t.faceHot : t.face;
     };
-    FillRect(dc, &up, Brush(face(kSpUp)));
-    FillRect(dc, &down, Brush(face(kSpDown)));
+    if (en) {
+        FaceBox(dc, up, 0, face(kSpUp), face(kSpUp));
+        FaceBox(dc, down, 0, face(kSpDown), face(kSpDown));
+    } else {
+        FillRect(dc, &up, Brush(face(kSpUp)));
+        FillRect(dc, &down, Brush(face(kSpDown)));
+    }
     RECT vline{rc.right - aw, 1, rc.right - aw + 1, rc.bottom - 1}, hline{rc.right - aw, mid, rc.right - 1, mid + 1};
     FillRect(dc, &vline, Brush(t.line));
     FillRect(dc, &hline, Brush(t.line));
@@ -725,6 +741,43 @@ void Box(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
     SelectObject(dc, op);
     SelectObject(dc, ob);
 }
+
+namespace {
+COLORREF Shade(COLORREF c, int d) {
+    auto f = [d](int v) { return BYTE(std::clamp(v + d, 0, 255)); };
+    return RGB(f(GetRValue(c)), f(GetGValue(c)), f(GetBValue(c)));
+}
+void Gradient(HDC dc, const RECT& r, COLORREF top, COLORREF bottom) {
+    TRIVERTEX v[2] = {{r.left, r.top, COLOR16(GetRValue(top) << 8), COLOR16(GetGValue(top) << 8),
+                       COLOR16(GetBValue(top) << 8), 0},
+                      {r.right, r.bottom, COLOR16(GetRValue(bottom) << 8), COLOR16(GetGValue(bottom) << 8),
+                       COLOR16(GetBValue(bottom) << 8), 0}};
+    GRADIENT_RECT g{0, 1};
+    GradientFill(dc, v, 2, &g, 1, GRADIENT_FILL_RECT_V);
+}
+}  // namespace
+
+// Кнопка как в оригинале (Windows 7): верхняя половина светлая, нижняя заметно серее, тёмная рамка.
+void FaceBox(HDC dc, const RECT& r, int radius, COLORREF face, COLORREF border) {
+    bool dark = g_t.dark;
+    int up = dark ? 10 : 12, lo = dark ? -6 : -14, bot = dark ? -14 : -30;
+    HRGN clip = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
+    int saved = SaveDC(dc);
+    SelectClipRgn(dc, clip);
+    int mid = (r.top + r.bottom) / 2;
+    Gradient(dc, RECT{r.left, r.top, r.right, mid}, Shade(face, up), Shade(face, up - 6));
+    Gradient(dc, RECT{r.left, mid, r.right, r.bottom}, Shade(face, lo), Shade(face, bot));
+    RestoreDC(dc, saved);
+    DeleteObject(clip);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(DC_PEN)), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    SetDCPenColor(dc, border);
+    if (radius > 0) RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    else Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+}
+
+COLORREF FaceEdge() { return g_t.dark ? g_t.line : RGB(112, 112, 112); }
 
 bool SystemDark() {
     DWORD v = 1, size = sizeof v;
