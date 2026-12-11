@@ -1086,13 +1086,15 @@ HWND Slider(DWORD style, int x, int y, int w, int h, int id, int lo, int hi, int
     return s;
 }
 
-// Щелчок по пустому месту списка (ниже последней песни) ничего не меняет: выделение остаётся на треке.
+// Щелчок по пустому месту списка (ниже последней песни) снимает серую подсветку.
+// Песня при этом остаётся открытой и играет дальше — это только выделение.
 WNDPROC g_listProc = nullptr;
 LRESULT CALLBACK ListProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK || m == WM_RBUTTONDOWN) {
         LRESULT hit = CallWindowProcW(g_listProc, h, LB_ITEMFROMPOINT, 0, lp);
         if (HIWORD(hit) != 0 || int(SendMessageW(h, LB_GETCOUNT, 0, 0)) == 0) {  // мимо песен
             SetFocus(h);
+            if (m != WM_RBUTTONDOWN) SendMessageW(h, LB_SETCURSEL, WPARAM(-1), 0);
             return 0;
         }
     }
@@ -1379,10 +1381,8 @@ void DrawListItem(const DRAWITEMSTRUCT* di) {
     }
     // Выбранная/текущая песня — серая подсветка фона (синюю Тим просил убрать)
     // только выбранная: подсветка переезжает сразу по щелчку, не ждёт, пока новый трек загрузится
-    // если выделение всё же пропало — подсвечиваем ту, что открыта
-    int cur = g_loading ? g_loadIndex : g_current;
-    bool mark = (di->itemState & ODS_SELECTED) != 0 ||
-                (SendMessageW(g_list, LB_GETCURSEL, 0, 0) < 0 && int(di->itemID) == cur);
+    // щелчок по пустому месту снимает выделение — тогда подсветки нет вовсе
+    bool mark = (di->itemState & ODS_SELECTED) != 0;
     FillRect(di->hDC, &r, ui::Brush(mark ? t.selBg : t.field));
     int len = int(SendMessageW(g_list, LB_GETTEXTLEN, di->itemID, 0));
     std::wstring text(size_t(std::max(len, 0)) + 1, L'\0');
