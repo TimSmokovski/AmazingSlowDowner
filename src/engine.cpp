@@ -63,6 +63,10 @@ struct Biquad {
 struct Engine::Impl {
     ma_device device{};
     bool deviceOk = false;
+    std::atomic<bool> lost{false}, closing{false};
+    std::atomic<unsigned long long> lastCallback{0};
+    bool reopen = false;               // устройство потеряно, а новое пока не открылось
+    unsigned long long lastTry = 0;
     int deviceRate = 0;
     bool offline = false;
     std::mutex swap;  // смена трека при открытом устройстве
@@ -100,7 +104,23 @@ struct Engine::Impl {
     }
 
     static void Callback(ma_device* dev, void* out, const void*, ma_uint32 frames) {
-        static_cast<Impl*>(dev->pUserData)->Render(static_cast<float*>(out), int(frames));
+        Impl* self = static_cast<Impl*>(dev->pUserData);
+        self->lastCallback = GetTickCount64();
+        self->Render(static_cast<float*>(out), int(frames));
+    }
+
+    // Устройство остановилось не по нашей воле — его выдернули или Windows его закрыла
+    static void Notify(const ma_device_notification* n) {
+        Impl* self = static_cast<Impl*>(n->pDevice->pUserData);
+        if (n->type == ma_device_notification_type_stopped && !self->closing.load()) self->lost = true;
+    }
+
+    // Устройство живо? Открыто, запущено и звук действительно забирает (раз в 20 мс).
+    bool DeviceAlive() const {
+        if (!deviceOk) return true;  // закрыто — значит, просто ещё не нужно
+        if (lost.load()) return false;
+        if (ma_device_get_state(const_cast<ma_device*>(&device)) != ma_device_state_started) return false;
+        return GetTickCount64() - lastCallback.load() < 1500;
     }
 
     static int RbIndex(int t) { return t == kTypeIV ? 0 : (t == kTypeII ? 1 : -1); }
@@ -374,7 +394,10 @@ struct Engine::Impl {
         cfg.performanceProfile = ma_performance_profile_conservative;
         cfg.periodSizeInMilliseconds = 20;
         cfg.dataCallback = &Impl::Callback;
+        cfg.notificationCallback = &Impl::Notify;
         cfg.pUserData = this;
+        lost = false;
+        lastCallback = GetTickCount64();
         if (ma_device_init(nullptr, &cfg, &device) != MA_SUCCESS) {
             err = L"Нет устройства вывода звука — подключите наушники или колонки";
             return false;
@@ -391,10 +414,21 @@ struct Engine::Impl {
 
     void CloseDevice() {
         if (deviceOk) {
+            closing = true;  // своя остановка — не «потеря»
             ma_device_uninit(&device);
+            closing = false;
             deviceOk = false;
             deviceRate = 0;
         }
+        lost = false;
+    }
+
+    // Пропавшее устройство — закрыть и открыть заново (на том, что сейчас выбрано в Windows).
+    bool Revive(std::wstring& err) {
+        if (deviceOk && DeviceAlive()) return true;
+        CloseDevice();
+        reopen = !OpenDevice(err);  // не вышло — CheckDevice будет пробовать дальше
+        return !reopen;
     }
 };
 
@@ -406,7 +440,7 @@ Engine::~Engine() {
 
 bool Engine::SetTrack(std::shared_ptr<Track> track, std::wstring& err, bool withDevice) {
     // Устройство держим открытым, если частота та же: переоткрытие стоило ~0.1 с на каждый переход.
-    if (!withDevice || !track || p_->deviceRate != track->sampleRate) p_->CloseDevice();
+    if (!withDevice || !track || p_->deviceRate != track->sampleRate || !p_->DeviceAlive()) p_->CloseDevice();
     {
     std::lock_guard<std::mutex> guard(p_->swap);
     p_->offline = !withDevice;
@@ -457,7 +491,7 @@ bool Engine::Play(double fromSec, std::wstring& err) {
         err = L"файл не открыт";
         return false;
     }
-    if (!p_->OpenDevice(err)) return false;
+    if (!p_->Revive(err)) return false;  // наушники выдергивали — переоткрыть, а не играть в пустоту
     double total = p_->track->lengthFrames();
     double pos = std::clamp(fromSec * p_->track->sampleRate, 0.0, std::max(0.0, total - 1));
     p_->ended = false;
@@ -520,6 +554,29 @@ void Engine::SetEqGain(int band, double db) {
 }
 
 bool Engine::TakeEnded() { return p_->ended.exchange(false); }
+
+bool Engine::CheckDevice() {
+    Impl& p = *p_;
+    if (p.offline || !p.track) return true;
+    if (!p.reopen && p.DeviceAlive()) return true;
+    unsigned long long now = GetTickCount64();  // устройства может не быть совсем — пробуем раз в секунду
+    if (p.reopen && now - p.lastTry < 1000) return false;
+    p.lastTry = now;
+    bool was = p.playing.load();
+    double at = p.heard.load();  // пока устройство молчало, позиция стояла — продолжим отсюда
+    std::wstring err;
+    if (!p.Revive(err)) return false;
+    if (was) {
+        p.commandPos = (long long)at;
+        p.command = kStart;
+        p.playing = true;
+    }
+    return true;
+}
+
+void Engine::DropDeviceForTest() {
+    if (p_->deviceOk) ma_device_stop(&p_->device);  // как будто Windows закрыла поток
+}
 
 void Engine::Shutdown() {
     p_->playing = false;

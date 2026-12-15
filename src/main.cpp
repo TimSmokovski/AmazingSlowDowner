@@ -1145,6 +1145,7 @@ void CreateControls() {
 }
 
 void OnTimer() {
+    g_engine.CheckDevice();  // выдернули/вставили наушники — переподключиться и играть дальше
     if (g_engine.TakeEnded()) g_paused = false;
     double pos = g_engine.PositionSec();
     ShowPosition(pos);
