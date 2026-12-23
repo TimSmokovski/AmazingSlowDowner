@@ -626,7 +626,8 @@ LRESULT CALLBACK SpinProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_CHAR:
             if (wp >= L'0' && wp <= L'9') {
-                if (d->typed.size() >= 2) d->typed.clear();
+                size_t most = (GetWindowLongPtrW(h, GWL_STYLE) & kSpDigits3) ? 3 : 2;
+                if (d->typed.size() >= most) d->typed.clear();
                 d->typed += wchar_t(wp);
                 Redraw(h);
             } else if (wp == 8 && !d->typed.empty()) {

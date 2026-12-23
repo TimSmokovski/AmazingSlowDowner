@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "metronome.h"
 #include "ui.h"
 #include "update.h"
 #include "version.h"
@@ -40,11 +41,14 @@ enum : int {
     IDC_STARTPT = IDC_SPIN0 + 6, IDC_ENDPT, IDC_START, IDC_END, IDC_COMMENT, IDC_LOOP,
     IDC_SPEED, IDC_PITCH, IDC_MIX, IDC_CUE, IDC_PLAY, IDC_PAUSE, IDC_STOP,
     IDC_EQ0 = 150,
+    IDC_METRO = 170, IDC_BPM, IDC_TAP, IDC_METER, IDC_METROVOL, IDC_SOUND,
     IDM_OPEN = 201, IDM_EXIT, IDM_ABOUT, IDM_KEYS, IDM_MARK_START, IDM_MARK_END, IDM_LOOP, IDM_STEREO,
     IDM_CLEAR, IDM_LIGHT, IDM_DARK, IDM_SYSTEM,
     IDM_L_PLAY, IDM_L_REMOVE, IDM_L_CLEAR, IDM_L_LOCATE, IDM_L_SORT,  // меню списка (правая кнопка)
-    IDM_UPDATE, IDM_AUTOUPDATE,
+    IDM_UPDATE, IDM_AUTOUPDATE, IDM_SHOWMETRO,
     IDM_TYPE0 = 230,
+    IDM_METER0 = 240,
+    IDM_SOUND0 = 250,
 };
 const UINT WM_APP_LOADED = WM_APP + 1;
 const UINT WM_APP_UPDATE_INFO = WM_APP + 2;   // lp = UpdateInfo*
@@ -64,6 +68,10 @@ const int kSpinX[3] = {358, 456, 554}, kSpinW = 64;
 const int kStatusX[6] = {0, 330, 490, 620, 710, kW};
 const wchar_t* const kTypeNames[4] = {L"Slow Down Type IV", L"Slow Down Type III", L"Slow Down Type II",
                                       L"Processing Off"};
+const wchar_t* const kMeterNames[5] = {L"4/4", L"3/4", L"2/4", L"6/8", L"No accent"};
+const wchar_t* const kMeterShort[5] = {L"4/4", L"3/4", L"2/4", L"6/8", L"—"};
+const wchar_t* const kSoundNames[Metronome::kSounds] = {L"Beep", L"Click", L"Wood", L"Bell", L"Drums"};
+const int kMeterBeats[5] = {4, 3, 2, 6, 1};
 
 struct LoadResult {
     int seq, index;
@@ -94,11 +102,15 @@ struct Preset {
 
 HINSTANCE g_inst;
 HWND g_wnd, g_list, g_vol, g_eqOn, g_ka, g_st, g_typeBtn, g_spin[6], g_startPt, g_endPt, g_start, g_end,
-    g_comment, g_loopCk, g_speed, g_pitch, g_mixSl, g_cue, g_eq[Engine::kEqBands];
+    g_comment, g_loopCk, g_speed, g_pitch, g_mixSl, g_cue, g_eq[Engine::kEqBands],
+    g_metroCk, g_bpmSpin, g_meterBtn, g_soundBtn, g_metroVolSl;
 HFONT g_font, g_fontSym;
 ULONG_PTR g_gdiplus;
 
 Engine g_engine;
+Metronome g_metro;
+int g_bpm = 120, g_meter = 0, g_sound = 0, g_metroVol = 70;
+bool g_showMetro = true;  // строка метронома видна (Options)
 std::shared_ptr<Track> g_track;
 std::shared_ptr<Track> g_pending;  // выбранный, но ещё не готовый к игре
 std::vector<std::wstring> g_files;
@@ -214,6 +226,11 @@ void LoadSettings() {
     g_volume = std::clamp(ReadInt(L"volume", 100), 0, 100);
     g_stereo = ReadInt(L"stereo", 1) != 0;
     g_eqEnabled = ReadInt(L"eq", 0) != 0;
+    g_showMetro = ReadInt(L"showmetro", 1) != 0;
+    g_bpm = std::clamp(ReadInt(L"bpm", 120), int(Metronome::kMinBpm), int(Metronome::kMaxBpm));
+    g_meter = std::clamp(ReadInt(L"meter", 0), 0, 4);
+    g_sound = std::clamp(ReadInt(L"metrosound", 0), 0, Metronome::kSounds - 1);
+    g_metroVol = std::clamp(ReadInt(L"metrovol", 70), 0, 100);
     for (int i = 0; i < Engine::kEqBands; ++i) {
         wchar_t k[8];
         swprintf(k, 8, L"eq%d", i);
@@ -227,6 +244,11 @@ void SaveSettings() {
     WriteInt(L"volume", g_volume);
     WriteInt(L"stereo", g_stereo);
     WriteInt(L"eq", g_eqEnabled);
+    WriteInt(L"showmetro", g_showMetro);
+    WriteInt(L"bpm", g_bpm);
+    WriteInt(L"meter", g_meter);
+    WriteInt(L"metrosound", g_sound);
+    WriteInt(L"metrovol", g_metroVol);
     for (int i = 0; i < Engine::kEqBands; ++i) {
         wchar_t k[8];
         swprintf(k, 8, L"eq%d", i);
@@ -450,6 +472,11 @@ void PaintMain(HDC dc, const RECT& rc) {
     Text(dc, L"R", 772, 286, 16, 22, DT_CENTER, t.text);
     Text(dc, L"Cue", 300, 326, 56, 22, DT_LEFT, t.text);
 
+    if (g_showMetro) {
+        Text(dc, L"BPM", 474, 361, 34, 26, DT_LEFT, t.text);
+        Text(dc, L"Vol", 696, 361, 28, 26, DT_LEFT, t.text);
+    }
+
     // строка состояния
     RECT line{0, S(kH), rc.right, S(kH) + 1};
     FillRect(dc, &line, ui::Brush(t.line));
@@ -526,6 +553,84 @@ void ApplyType() {
     g_type = std::clamp(g_type, 0, 3);
     g_engine.SetType(g_type);
     SetWindowTextW(g_typeBtn, kTypeNames[g_type]);
+}
+
+// ---------- метроном: сам по себе, с песней не связан ----------
+
+void ApplyMetronome() {
+    g_bpm = std::clamp(g_bpm, int(Metronome::kMinBpm), int(Metronome::kMaxBpm));
+    g_metroVol = std::clamp(g_metroVol, 0, 100);
+    float v = g_metroVol / 100.0f;
+    g_metro.SetBpm(g_bpm);
+    g_metro.SetBeats(kMeterBeats[g_meter]);
+    g_metro.SetSound(g_sound);
+    g_metro.SetVolume(v * v);
+    SetVal(g_bpmSpin, g_bpm);
+    SetVal(g_metroVolSl, g_metroVol);
+    SetWindowTextW(g_meterBtn, kMeterShort[g_meter]);
+    SetWindowTextW(g_soundBtn, kSoundNames[g_sound]);
+}
+
+void SwitchMetronome(bool on) {
+    std::wstring err;
+    if (on && !g_metro.Start(err)) MessageBoxW(g_wnd, err.c_str(), kAppName, MB_ICONWARNING);
+    if (!on) g_metro.Stop();
+    SetVal(g_metroCk, g_metro.IsOn());
+}
+
+// Убрать строку метронома совсем (Options → Show Metronome). Спрятанный — молчит, M и T не действуют.
+void ShowMetronome(bool on) {
+    g_showMetro = on;
+    if (!on) {
+        SwitchMetronome(false);
+        SetFocus(g_wnd);  // фокус мог остаться в спрятанном поле темпа
+    }
+    for (int id = IDC_METRO; id <= IDC_SOUND; ++id) ShowWindow(GetDlgItem(g_wnd, id), on ? SW_SHOW : SW_HIDE);
+    Invalidate(RECT{300, 356, kW, 392});
+}
+
+// Темп настукивают: среднее по последним ударам; пауза больше 3 с (темп 20) — начали заново.
+void OnTap() {
+    static std::vector<double> taps;
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    double t = double(now.QuadPart) / double(freq.QuadPart);
+    if (!taps.empty() && t - taps.back() > 3.05) taps.clear();
+    taps.push_back(t);
+    if (taps.size() > 9) taps.erase(taps.begin());
+    if (taps.size() < 2 || t <= taps.front()) return;
+    g_bpm = int(std::lround(60.0 * double(taps.size() - 1) / (t - taps.front())));
+    ApplyMetronome();
+}
+
+void OnMeterMenu() {
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 5; ++i) AppendMenuW(m, MF_STRING, IDM_METER0 + i, kMeterNames[i]);
+    CheckMenuRadioItem(m, IDM_METER0, IDM_METER0 + 4, IDM_METER0 + g_meter, MF_BYCOMMAND);
+    RECT r;
+    GetWindowRect(g_meterBtn, &r);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, g_wnd, nullptr);
+    DestroyMenu(m);
+    if (cmd >= IDM_METER0 && cmd < IDM_METER0 + 5) {
+        g_meter = cmd - IDM_METER0;
+        g_metro.Reset();  // новый размер — с первой доли
+        ApplyMetronome();
+    }
+}
+
+void OnSoundMenu() {
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < Metronome::kSounds; ++i) AppendMenuW(m, MF_STRING, IDM_SOUND0 + i, kSoundNames[i]);
+    CheckMenuRadioItem(m, IDM_SOUND0, IDM_SOUND0 + Metronome::kSounds - 1, IDM_SOUND0 + g_sound, MF_BYCOMMAND);
+    RECT r;
+    GetWindowRect(g_soundBtn, &r);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, g_wnd, nullptr);
+    DestroyMenu(m);
+    if (cmd >= IDM_SOUND0 && cmd < IDM_SOUND0 + Metronome::kSounds) {
+        g_sound = cmd - IDM_SOUND0;
+        ApplyMetronome();
+    }
 }
 
 void ShowRegion() {
@@ -1005,6 +1110,17 @@ void OnSlider(HWND h, int code) {
             default: return;
         }
         ApplyVolume();
+    } else if (h == g_metroVolSl) {
+        switch (code) {
+            case ui::kReset: g_metroVol = 70; break;
+            case ui::kDec: g_metroVol -= 1; break;
+            case ui::kInc: g_metroVol += 1; break;
+            case ui::kPageDec: g_metroVol -= 10; break;
+            case ui::kPageInc: g_metroVol += 10; break;
+            case ui::kTrack: g_metroVol = Val(h); break;
+            default: return;
+        }
+        ApplyMetronome();
     } else if (h == g_start || h == g_end) {
         bool isStart = h == g_start;
         int f = isStart ? g_startF : g_endF;
@@ -1137,6 +1253,13 @@ void CreateControls() {
     g_mixSl = Slider(ui::kSlArrows | ui::kSlCenter, 376, 286, 394, 22, IDC_MIX, -100, 100, g_mixVal);
     g_cue = Slider(0, 358, 326, 430, 22, IDC_CUE, 0, 1, 0);
 
+    g_metroCk = Make(ui::kButton, L"Metronome", ui::kBtnCheck, 300, 363, 108, 22, IDC_METRO);
+    g_bpmSpin = Make(ui::kSpin, L"", ui::kSpDigits3, 410, 361, 60, 26, IDC_BPM);
+    Make(ui::kButton, L"Tap", 0, 510, 361, 42, 26, IDC_TAP);
+    g_meterBtn = Make(ui::kButton, L"4/4", ui::kBtnDrop, 556, 361, 58, 26, IDC_METER);
+    g_soundBtn = Make(ui::kButton, L"Beep", ui::kBtnDrop, 618, 361, 74, 26, IDC_SOUND);
+    g_metroVolSl = Slider(0, 726, 363, 62, 22, IDC_METROVOL, 0, 100, g_metroVol);
+
     Make(ui::kButton, L"▶", ui::kBtnSymbol, 358, 400, 136, 34, IDC_PLAY);
     Make(ui::kButton, L"❚❚", ui::kBtnSymbol, 505, 400, 136, 34, IDC_PAUSE);
     Make(ui::kButton, L"■", ui::kBtnSymbol, 652, 400, 136, 34, IDC_STOP);
@@ -1146,6 +1269,7 @@ void CreateControls() {
 
 void OnTimer() {
     g_engine.CheckDevice();  // выдернули/вставили наушники — переподключиться и играть дальше
+    g_metro.Check();
     if (g_engine.TakeEnded()) g_paused = false;
     double pos = g_engine.PositionSec();
     ShowPosition(pos);
@@ -1275,6 +1399,8 @@ HMENU BuildMenu() {
     AppendMenuW(opt, MF_STRING, IDM_DARK, L"&Dark Theme");
     AppendMenuW(opt, MF_STRING, IDM_SYSTEM, L"Theme as in &Windows");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(opt, MF_STRING, IDM_SHOWMETRO, L"Show &Metronome");
+    AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING, IDM_AUTOUPDATE, L"Check for Updates at &Startup");
     AppendMenuW(help, MF_STRING, IDM_KEYS, L"&Keyboard Shortcuts");
     AppendMenuW(help, MF_STRING, IDM_UPDATE, L"Check for &Updates...");
@@ -1302,6 +1428,10 @@ void OnMenuCommand(int id) {
             g_autoUpdate = !g_autoUpdate;
             WriteInt(L"autoupdate", g_autoUpdate);
             break;
+        case IDM_SHOWMETRO:
+            ShowMetronome(!g_showMetro);
+            WriteInt(L"showmetro", g_showMetro);
+            break;
         case IDM_LIGHT:
         case IDM_DARK:
         case IDM_SYSTEM:
@@ -1313,7 +1443,8 @@ void OnMenuCommand(int id) {
             MessageBoxW(g_wnd,
                         L"Пробел — пауза / продолжить\n"
                         L"Ctrl+O — открыть файл\n"
-                        L"L — петля, S — стерео/моно\n\n"
+                        L"L — петля, S — стерео/моно\n"
+                        L"M — метроном, T — настучать темп\n\n"
                         L"0…9 — вызвать пресет, Ctrl+0…9 — запомнить, Ctrl+L — стереть пресеты песни\n\n"
                         L"Num 5 / Num 2 — отметить начало / конец участка\n"
                         L"Num 4 / Num 6 — начало участка −/+ 1 с (с Ctrl — на кадр)\n"
@@ -1355,6 +1486,17 @@ void OnControl(int id, int code) {
         case IDC_STARTPT: MarkStart(); break;
         case IDC_ENDPT: MarkEnd(); break;
         case IDC_TYPE: OnTypeMenu(); break;
+        case IDC_METRO: SwitchMetronome(Val(g_metroCk) != 0); break;
+        case IDC_TAP: OnTap(); break;
+        case IDC_METER: OnMeterMenu(); break;
+        case IDC_SOUND: OnSoundMenu(); break;
+        case IDC_BPM:
+            if (code == ui::kSpinTyped) g_bpm = Val(g_bpmSpin);
+            else if (code == ui::kSpinInc) ++g_bpm;
+            else if (code == ui::kSpinDec) --g_bpm;
+            else break;
+            ApplyMetronome();
+            break;
         case IDC_LOOP: g_loopOn = Val(g_loopCk) != 0; ApplyChecks(); break;
         case IDC_EQON: g_eqEnabled = Val(g_eqOn) != 0; ApplyChecks(); break;
         case IDC_KA: g_karaoke = Val(g_ka) != 0; ApplyChecks(); break;
@@ -1411,6 +1553,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (int i = 0; i < Engine::kEqBands; ++i) ApplyEq(i);
             ApplyChecks();
             ApplyType();
+            ApplyMetronome();
+            if (!g_showMetro) ShowMetronome(false);
             RefreshState();
             ApplyTheme();
             DragAcceptFiles(hwnd, TRUE);
@@ -1436,6 +1580,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CheckMenuItem(m, IDM_LOOP, MF_BYCOMMAND | (g_loopOn ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(m, IDM_STEREO, MF_BYCOMMAND | (g_stereo ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuItem(m, IDM_AUTOUPDATE, MF_BYCOMMAND | (g_autoUpdate ? MF_CHECKED : MF_UNCHECKED));
+            CheckMenuItem(m, IDM_SHOWMETRO, MF_BYCOMMAND | (g_showMetro ? MF_CHECKED : MF_UNCHECKED));
             CheckMenuRadioItem(m, IDM_LIGHT, IDM_SYSTEM, IDM_LIGHT + g_themeMode, MF_BYCOMMAND);
             UINT en = MF_BYCOMMAND | (g_track ? MF_ENABLED : MF_GRAYED);
             for (int id : {IDM_MARK_START, IDM_MARK_END, IDM_CLEAR}) EnableMenuItem(m, id, en);
@@ -1511,6 +1656,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, kUiTimer);
+            g_metro.Stop();
             g_engine.Shutdown();
             SaveSettings();
             SavePlaylist();
@@ -1534,6 +1680,7 @@ bool HandleKey(const MSG& m) {
     }
     for (HWND s : g_spin)
         if (focus == s) return false;
+    if (focus == g_bpmSpin) return false;
 
     WPARAM k = m.wParam;
     if (k == VK_SPACE) {
@@ -1571,6 +1718,14 @@ bool HandleKey(const MSG& m) {
     if (ctrl) return false;
     if (k == 'L') {
         ToggleLoop();
+        return true;
+    }
+    if (g_showMetro && k == 'M') {
+        if (!(m.lParam & (1 << 30))) SwitchMetronome(!g_metro.IsOn());
+        return true;
+    }
+    if (g_showMetro && k == 'T') {
+        if (!(m.lParam & (1 << 30))) OnTap();
         return true;
     }
     if (k == 'S') {

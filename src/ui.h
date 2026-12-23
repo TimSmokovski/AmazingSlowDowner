@@ -25,6 +25,7 @@ extern const wchar_t kSpin[];    // число со стрелками ввер�
 // стили (младшие биты стиля окна)
 const DWORD kBtnSymbol = 0x1, kBtnCheck = 0x2, kBtnDrop = 0x4;
 const DWORD kSlVert = 0x1, kSlArrows = 0x2, kSlCenter = 0x4, kSlNoFill = 0x8;
+const DWORD kSpDigits3 = 0x1;  // поле со стрелками: до трёх цифр (обычно две)
 const DWORD kSlDetent = 0x10;  // при перетаскивании «прилипает» к середине (0 дБ эквалайзера)
 
 // сообщения элементам

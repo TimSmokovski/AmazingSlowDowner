@@ -13,12 +13,12 @@ if not exist build\rubberband.obj (
   cl /nologo /c /O2 /Oi /GL /MT /DNDEBUG /utf-8 /EHsc /std:c++17 /W0 /D_USE_MATH_DEFINES /DNOMINMAX ^
     /I third_party\rubberband /Fobuild\rubberband.obj third_party\rubberband\single\RubberBandSingle.cpp || exit /b 1
 )
-cl %CXXFLAGS% src\main.cpp src\ui.cpp src\engine.cpp src\decode.cpp src\update.cpp || exit /b 1
+cl %CXXFLAGS% src\main.cpp src\ui.cpp src\engine.cpp src\metronome.cpp src\decode.cpp src\update.cpp || exit /b 1
 cl /nologo /c /O2 /GL /MT /DNDEBUG /w /Fobuild\ third_party\stb_vorbis.c || exit /b 1
 rc /nologo /fo build\app.res res\app.rc || exit /b 1
 
 link /nologo /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /OUT:build\AmazingSlowDowner.exe ^
-  build\main.obj build\ui.obj build\engine.obj build\decode.obj build\update.obj build\stb_vorbis.obj build\rubberband.obj build\app.res ^
+  build\main.obj build\ui.obj build\engine.obj build\metronome.obj build\decode.obj build\update.obj build\stb_vorbis.obj build\rubberband.obj build\app.res ^
   user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib gdiplus.lib advapi32.lib ^
   dwmapi.lib uxtheme.lib mfplat.lib mfreadwrite.lib mfuuid.lib winhttp.lib bcrypt.lib ^
   "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'" || exit /b 1
