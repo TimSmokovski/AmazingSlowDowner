@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include "output_watch.h"
 #include "audio_out.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@ struct Metronome::Impl {
     std::atomic<bool> lost{false}, closing{false}, reset{true};
     std::atomic<unsigned long long> lastCallback{0};
     unsigned long long lastTry = 0;
+    unsigned outputSeen = 0;  // OutputWatch::Changes() на момент открытия
 
     std::atomic<int> bpm{120}, beats{4}, sound{kBeep};
     std::atomic<float> volume{0.5f};
@@ -118,6 +120,10 @@ struct Metronome::Impl {
         cfg.dataCallback = &Impl::Callback;
         cfg.notificationCallback = &Impl::Notify;
         cfg.pUserData = this;
+        // за сменой вывода следит OutputWatch, устройство переоткрывает окно; miniaudio сама это делать не должна
+        cfg.wasapi.noAutoStreamRouting = MA_TRUE;
+        cfg.wasapi.usage = ma_wasapi_usage_pro_audio;  // звуковой приоритет Windows: не ждать очереди за другими программами
+        outputSeen = OutputWatch::Changes();
         lost = false;
         lastCallback = GetTickCount64();
         if (ma_device_init(nullptr, &cfg, &device) != MA_SUCCESS) return false;
@@ -137,7 +143,7 @@ struct Metronome::Impl {
     }
 
     bool Alive() {
-        return open && !lost.load() && ma_device_get_state(&device) == ma_device_state_started &&
+        return open && !lost.load() && OutputWatch::Changes() == outputSeen && ma_device_get_state(&device) == ma_device_state_started &&
                GetTickCount64() - lastCallback.load() < 1500;
     }
 };

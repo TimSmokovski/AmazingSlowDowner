@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "engine.h"
 
+#include "output_watch.h"
 #define MINIAUDIO_IMPLEMENTATION
 #include "audio_out.h"
 
@@ -58,6 +59,7 @@ struct Engine::Impl {
     std::atomic<unsigned long long> lastCallback{0};
     bool reopen = false;               // устройство потеряно, а новое пока не открылось
     unsigned long long lastTry = 0;
+    unsigned outputSeen = 0;           // OutputWatch::Changes() на момент открытия
     int deviceRate = 0;
     bool offline = false;
     std::mutex swap;  // смена трека при открытом устройстве
@@ -109,7 +111,7 @@ struct Engine::Impl {
     // Устройство живо? Открыто, запущено и звук действительно забирает (раз в 20 мс).
     bool DeviceAlive() const {
         if (!deviceOk) return true;  // закрыто — значит, просто ещё не нужно
-        if (lost.load()) return false;
+        if (lost.load() || OutputWatch::Changes() != outputSeen) return false;
         if (ma_device_get_state(const_cast<ma_device*>(&device)) != ma_device_state_started) return false;
         return GetTickCount64() - lastCallback.load() < 1500;
     }
@@ -387,6 +389,10 @@ struct Engine::Impl {
         cfg.dataCallback = &Impl::Callback;
         cfg.notificationCallback = &Impl::Notify;
         cfg.pUserData = this;
+        // за сменой вывода следит OutputWatch, устройство переоткрывает окно; miniaudio сама это делать не должна
+        cfg.wasapi.noAutoStreamRouting = MA_TRUE;
+        cfg.wasapi.usage = ma_wasapi_usage_pro_audio;  // звуковой приоритет Windows: не ждать очереди за другими программами
+        outputSeen = OutputWatch::Changes();
         lost = false;
         lastCallback = GetTickCount64();
         if (ma_device_init(nullptr, &cfg, &device) != MA_SUCCESS) {
@@ -567,6 +573,12 @@ bool Engine::CheckDevice() {
 
 void Engine::DropDeviceForTest() {
     if (p_->deviceOk) ma_device_stop(&p_->device);  // как будто Windows закрыла поток
+}
+
+void Engine::ChangeOutputForTest() {
+    if (!p_->device.wasapi.notificationClient.lpVtbl) return;
+    auto* c = reinterpret_cast<ma_IMMNotificationClient*>(&p_->device.wasapi.notificationClient);
+    static_cast<ma_IMMNotificationClientVtbl*>(c->lpVtbl)->OnDefaultDeviceChanged(c, ma_eRender, ma_eConsole, L"test");
 }
 
 void Engine::Shutdown() {

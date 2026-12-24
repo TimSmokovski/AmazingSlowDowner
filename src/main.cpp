@@ -55,7 +55,7 @@ const UINT WM_APP_UPDATE_INFO = WM_APP + 2;   // lp = UpdateInfo*
 const UINT WM_APP_UPDATE_PROGRESS = WM_APP + 3;  // wp = проценты
 const UINT WM_APP_UPDATE_DONE = WM_APP + 4;   // lp = UpdateDone*
 const UINT WM_APP_LOAD_DONE = WM_APP + 5;     // трек дочитан до конца
-const UINT_PTR kUiTimer = 1;
+const UINT_PTR kUiTimer = 1, kSaveTimer = 2;
 
 // Раскладка в точках при 96 dpi — по снимку оригинала.
 const int kW = 800, kH = 448, kStatusH = 24;
@@ -266,6 +266,29 @@ void SavePlaylist() {
     for (size_t i = 0; i < g_files.size(); ++i) sec += L"f" + std::to_wstring(i) + L"=" + g_files[i] + L'\0';
     sec += L'\0';
     WritePrivateProfileSectionW(L"playlist", sec.c_str(), ini.c_str());
+}
+
+// Всё, что пишут SaveSettings и SavePlaylist, одной строкой — чтобы заметить изменения.
+std::wstring SavedState() {
+    std::wstring s;
+    for (int v : {g_themeMode, g_type, g_volume, int(g_stereo), int(g_eqEnabled), int(g_showMetro), g_bpm, g_meter,
+                  g_sound, g_metroVol, g_loading ? g_loadIndex : g_current})
+        s += std::to_wstring(v) + L'|';
+    for (int v : g_eqTenths) s += std::to_wstring(v) + L'|';
+    for (const auto& f : g_files) s += f + L'|';
+    return s;
+}
+
+// Раз в секунду: изменилось и устоялось (ползунок уже не тащат) — записать. Иначе при сбое пропадало бы всё с запуска.
+void AutoSave() {
+    static std::wstring saved = SavedState(), last = saved;
+    std::wstring now = SavedState();
+    if (now != saved && now == last) {
+        SaveSettings();
+        SavePlaylist();
+        saved = now;
+    }
+    last = std::move(now);
 }
 
 // Возвращает, какую песню открыть (-1 — никакую). Пропавшие с диска файлы пропускаются.
@@ -1653,9 +1676,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TIMER:
             if (wp == kUiTimer) OnTimer();
+            if (wp == kSaveTimer) AutoSave();
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, kUiTimer);
+            KillTimer(hwnd, kSaveTimer);
             g_metro.Stop();
             g_engine.Shutdown();
             SaveSettings();
@@ -1794,6 +1819,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (pick >= 0 && !(argv && argc > firstFile)) StartLoad(pick, false);
         }
     }
+    AutoSave();  // запомнить, с чего начали
+    SetTimer(wnd, kSaveTimer, 1000, nullptr);
     // файлы из командной строки (перетащили на ярлык) — добавляются к списку и открываются
     if (argv && argc > firstFile) {
         std::vector<std::wstring> paths(argv + firstFile, argv + argc);
